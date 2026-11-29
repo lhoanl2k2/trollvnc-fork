@@ -74,6 +74,8 @@ static int gTvCtlPort = 0;        // port for control connections (0 = disabled)
 static NSString *gBindHost = nil; // optional bind address from CLI/config
 static NSString *gDesktopName = @"TrollVNC";
 static BOOL gViewOnly = NO;
+
+#import "PhoneActions.h"
 static double gKeepAliveSec = 0.0; // 15..86400
 static BOOL gClipboardEnabled = YES;
 static BOOL gIsDaemonMode = NO; // set when launched with -daemon
@@ -3762,8 +3764,9 @@ static void setupRfbScreen(int argc, const char *argv[]) {
     gScreen->serverFormat.blueShift = 0;
     gScreen->frameBuffer = (char *)gFrontBuffer;
 
-    // Desktop name
-    gScreen->desktopName = strdup([gDesktopName UTF8String]);
+    // Desktop name + direct iOSView phone actions capability tag
+    gScreen->setTextChat = ivTextAction;
+    gScreen->desktopName = strdup([[gDesktopName stringByAppendingString:@" [iosview-actions/1]"] UTF8String]);
 
     // Server ports
     gScreen->port = gPort;

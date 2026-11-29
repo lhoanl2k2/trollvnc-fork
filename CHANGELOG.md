@@ -2,6 +2,11 @@
 
 All notable changes to TrollVNC are documented here.
 
+## [3.3-1013]
+
+### Added
+- Advertise the iOSView direct phone-actions protocol and support app listing/launch plus Control Center.
+
 ## [3.2] – 2026-04-19
 
 ### Added
