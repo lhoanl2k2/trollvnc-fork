@@ -237,7 +237,7 @@ static CFIndex sDirtyFrameCount = -1;
         IOSurfaceLock(srcSurface, kIOSurfaceLockReadOnly, NULL);
         IOSurfaceLock(dstSurface, 0, NULL);
         const uint8_t *sp = (const uint8_t *)IOSurfaceGetBaseAddress(srcSurface);
-        uint8_t *dp = (const uint8_t *)IOSurfaceGetBaseAddress(dstSurface);
+        uint8_t *dp = (uint8_t *)IOSurfaceGetBaseAddress(dstSurface);
         size_t sbpr = IOSurfaceGetBytesPerRow(srcSurface);
         size_t dbpr = IOSurfaceGetBytesPerRow(dstSurface);
         size_t rows = MIN(IOSurfaceGetHeight(srcSurface), IOSurfaceGetHeight(dstSurface));
