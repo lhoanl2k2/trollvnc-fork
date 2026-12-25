@@ -23,6 +23,7 @@
 #import <UIKit/UIGeometry.h>
 #import <UIKit/UIImage.h>
 #import <UIKit/UIScreen.h>
+#import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
 #import <CoreFoundation/CoreFoundation.h>
 
@@ -178,14 +179,20 @@ static CFIndex sDirtyFrameCount = -1;
 
     static IOSurfaceRef srcSurface;
     static IOSurfaceAcceleratorRef accelerator;
+    static CFTimeInterval sAccelRetryAt = -100;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         @autoreleasepool {
             srcSurface = IOSurfaceCreate((__bridge CFDictionaryRef)mRenderProperties);
-            IOSurfaceAcceleratorCreate(kCFAllocatorDefault, nil, &accelerator);
-
-            CFRunLoopSourceRef runLoopSource = IOSurfaceAcceleratorGetRunLoopSource(accelerator);
-            CFRunLoopAddSource(runLoop, runLoopSource, kCFRunLoopDefaultMode);
+            if (IOSurfaceAcceleratorCreate(kCFAllocatorDefault, nil, &accelerator) == kIOReturnSuccess && accelerator) {
+                CFRunLoopSourceRef runLoopSource = IOSurfaceAcceleratorGetRunLoopSource(accelerator);
+                if (runLoopSource) {
+                    CFRunLoopAddSource(runLoop, runLoopSource, kCFRunLoopDefaultMode);
+                }
+            } else {
+                accelerator = NULL;
+                sAccelRetryAt = CACurrentMediaTime() + 2.0;
+            }
         }
     });
 
@@ -196,7 +203,53 @@ static CFIndex sDirtyFrameCount = -1;
 
     // Fast ~20ms, sRGB, while the image is GOOD. Recommended.
     CARenderServerRenderDisplay(0 /* Main Display */, CFSTR("LCD"), srcSurface, 0, 0);
-    IOSurfaceAcceleratorTransferSurface(accelerator, srcSurface, dstSurface, NULL, NULL, NULL, NULL);
+
+    BOOL transferred = NO;
+    if (!accelerator && CACurrentMediaTime() >= sAccelRetryAt) {
+        sAccelRetryAt = CACurrentMediaTime() + 2.0;
+        IOSurfaceAcceleratorRef newAccel = NULL;
+        if (IOSurfaceAcceleratorCreate(kCFAllocatorDefault, nil, &newAccel) == kIOReturnSuccess && newAccel) {
+            accelerator = newAccel;
+            CFRunLoopSourceRef runLoopSource = IOSurfaceAcceleratorGetRunLoopSource(accelerator);
+            if (runLoopSource) {
+                CFRunLoopAddSource(runLoop, runLoopSource, kCFRunLoopDefaultMode);
+            }
+        }
+    }
+    if (accelerator) {
+        IOReturn xfer = IOSurfaceAcceleratorTransferSurface(accelerator, srcSurface, dstSurface, NULL, NULL, NULL, NULL);
+        if (xfer == kIOReturnSuccess) {
+            transferred = YES;
+        } else {
+            TVLog(@"ScreenCapturer: IOSurfaceAcceleratorTransferSurface failed (%d) — falling back to CPU copy", (int)xfer);
+            CFRunLoopSourceRef oldSrc = IOSurfaceAcceleratorGetRunLoopSource(accelerator);
+            if (oldSrc) {
+                CFRunLoopRemoveSource(runLoop, oldSrc, kCFRunLoopDefaultMode);
+            }
+            CFRelease(accelerator);
+            accelerator = NULL;
+            sAccelRetryAt = CACurrentMediaTime() + 2.0;
+        }
+    }
+    if (!transferred) {
+        // CPU fallback so dstSurface never stays frozen on stale pixels when
+        // IOSurfaceAccelerator faults or is unavailable.
+        IOSurfaceLock(srcSurface, kIOSurfaceLockReadOnly, NULL);
+        IOSurfaceLock(dstSurface, 0, NULL);
+        const uint8_t *sp = (const uint8_t *)IOSurfaceGetBaseAddress(srcSurface);
+        uint8_t *dp = (const uint8_t *)IOSurfaceGetBaseAddress(dstSurface);
+        size_t sbpr = IOSurfaceGetBytesPerRow(srcSurface);
+        size_t dbpr = IOSurfaceGetBytesPerRow(dstSurface);
+        size_t rows = MIN(IOSurfaceGetHeight(srcSurface), IOSurfaceGetHeight(dstSurface));
+        size_t bytes = MIN(sbpr, dbpr);
+        if (sp && dp) {
+            for (size_t y = 0; y < rows; y++) {
+                memcpy(dp + y * dbpr, sp + y * sbpr, bytes);
+            }
+        }
+        IOSurfaceUnlock(dstSurface, 0, NULL);
+        IOSurfaceUnlock(srcSurface, kIOSurfaceLockReadOnly, NULL);
+    }
 
     sDirtyFrameCount = dirtyFrameCount;
     return YES;
