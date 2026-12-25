@@ -30,6 +30,7 @@
 #import "IOKitSPI.h"
 #import "IOSurfaceSPI.h"
 #import "Logging.h"
+#import "ScreenCapturer.h"
 
 // A client that is this many frames behind gets its backlog dropped and
 // waits for the next keyframe. Sized to absorb normal multi-phone Wi-Fi
@@ -49,6 +50,8 @@ static const int kPoolThreshold = 6;
     std::atomic<int> pending;
     std::atomic<unsigned> sendGeneration;
     BOOL needKey;
+    uint16_t refreshToken;
+    uint64_t refreshAfter;
     BOOL closed;
     uint8_t inbuf[8];
     int inlen;
@@ -80,6 +83,8 @@ static std::atomic<int> gClientCount(0);
 // coalescing frames so main returns immediately and HID injection never stalls.
 static os_unfair_lock gCaptureLock = OS_UNFAIR_LOCK_INIT;
 static CVPixelBufferRef gCapturedPB = NULL;
+static std::atomic<uint64_t> gCaptureSerial(0);
+static uint64_t gPendingSerial = 0; // gEncQ: serial of a newly copied surface
 static BOOL gCaptureScheduled = NO;
 
 // Requests from the network side to the encoder (gEncQ).
@@ -229,6 +234,7 @@ static void recoverFromEncoderError(OSStatus errCode) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), gEncQ, ^{
             if (!gSession && gRetryEncoderAt == retry && gClientCount.load() > 0 && w > 0 && h > 0 &&
                 CACurrentMediaTime() >= retry && ensureSession(w, h)) {
+                gPendingSerial = 0; // replay after an encoder error
                 setPB(&gPendingPB, last);
                 pumpEncoder();
             }
@@ -415,7 +421,7 @@ static void vtOutputImpl(void *callbackRefCon, void *sourceRefCon, OSStatus stat
     uint8_t flags = key ? 1 : 0;
     if (key && gNeedDecoderReset.exchange(false))
         flags |= 4; // tell WebCodecs to rebuild its decoder after an encoder session reset
-    h[8] = flags;
+    h[8] = flags | 16; // supports in-band fresh capture requests ('F')
     h[9] = (uint8_t)((intptr_t)sourceRefCon & 3);
     h[10] = h[11] = 0;
 
@@ -442,11 +448,18 @@ static void vtOutputImpl(void *callbackRefCon, void *sourceRefCon, OSStatus stat
             }
             if (key)
                 c->needKey = NO;
+            NSData *delivery = frame;
+            if (c->refreshToken && ((uintptr_t)sourceRefCon >> 3) > c->refreshAfter) {
+                NSMutableData *reply = [frame mutableCopy];
+                put16((uint8_t *)reply.mutableBytes + 10, c->refreshToken);
+                delivery = reply;
+                c->refreshToken = 0;
+            }
             c->pending.fetch_add(1);
             unsigned generation = c->sendGeneration.load();
             dispatch_async(c->sendQ, ^{
                 BOOL ok = generation != c->sendGeneration.load() ||
-                          writeAll(c->fd, (const uint8_t *)frame.bytes, frame.length);
+                          writeAll(c->fd, (const uint8_t *)delivery.bytes, delivery.length);
                 c->pending.fetch_sub(1);
                 if (!ok) {
                     // A partially written packet makes this stream unusable.
@@ -644,20 +657,6 @@ static void encodeNow(void) {
     int nb = gNewBitrateKbps.exchange(0);
     if (nb > 0)
         applyBitrate(nb);
-    int targetKbps = gBitrateKbps;
-    if (isRefine && !key) {
-        // Refine frames can use extra bitrate to restore detail, then return to
-        // the configured target on the next ordinary frame.
-        int boosted = (int)MIN(20000LL, MAX((long long)gBitrateKbps * 2, (long long)gBitrateKbps + 1200));
-        targetKbps = boosted;
-    }
-    if (gSession && gAppliedBitrateKbps != targetKbps) {
-        OSStatus bitrateStatus = VTSessionSetProperty(
-            gSession, kVTCompressionPropertyKey_AverageBitRate,
-            (__bridge CFTypeRef) @(targetKbps * 1000));
-        if (bitrateStatus == noErr)
-            gAppliedBitrateKbps = targetKbps;
-    }
 
     NSDictionary *props = key ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES} : nil;
     int rot = gRotFn ? (gRotFn() & 3) : 0;
@@ -676,7 +675,7 @@ static void encodeNow(void) {
     os_unfair_lock_unlock(&gSessionCallbackLock);
     gEncodeCalls++;
     OSStatus st = VTCompressionSessionEncodeFrame(gSession, pb, pts, kCMTimeInvalid, (__bridge CFDictionaryRef)props,
-                                                  (void *)(intptr_t)(rot | (key ? 4 : 0)), NULL);
+                                                  (void *)(uintptr_t)(((isRefine ? 0 : gPendingSerial) << 3) | rot | (key ? 4 : 0)), NULL);
     gLastEncodeAt = CACurrentMediaTime();
     if (sentGen != 0 && gEncQ) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.55 * NSEC_PER_SEC)), gEncQ, ^{
@@ -749,6 +748,7 @@ static void pumpEncoder(void) {
 static void drainCapturedFrame(void) {
     os_unfair_lock_lock(&gCaptureLock);
     CVPixelBufferRef src = gCapturedPB;
+    uint64_t serial = gCaptureSerial.load(std::memory_order_relaxed);
     gCapturedPB = NULL;
     gCaptureScheduled = NO;
     os_unfair_lock_unlock(&gCaptureLock);
@@ -772,6 +772,7 @@ static void drainCapturedFrame(void) {
                 gCopies++;
                 if (gPendingPB && gPendingPB != gLastPB) gSupersededCopies++;
                 setPB(&gPendingPB, copy);
+                gPendingSerial = serial;
                 CVPixelBufferRelease(copy);
                 pumpEncoder();
             }
@@ -795,6 +796,7 @@ void TVH264PushFrame(CMSampleBufferRef sampleBuffer) {
         return;
     gCaptureCount.fetch_add(1, std::memory_order_relaxed);
     os_unfair_lock_lock(&gCaptureLock);
+    gCaptureSerial.fetch_add(1, std::memory_order_relaxed);
     setPB(&gCapturedPB, src);
     BOOL wake = !gCaptureScheduled;
     gCaptureScheduled = YES;
@@ -894,7 +896,7 @@ static void sendIdent(TVH264Client *c) {
 
 // Length of a command with arguments (0 = not one).
 static int commandLength(uint8_t c) {
-    return c == 'B' ? 5 : c == 'P' ? 3 : 0;
+    return c == 'B' ? 5 : (c == 'P' || c == 'F') ? 3 : 0;
 }
 
 static void handleClientBytes(TVH264Client *c, const uint8_t *buf, ssize_t n) {
@@ -920,6 +922,12 @@ static void handleClientBytes(TVH264Client *c, const uint8_t *buf, ssize_t n) {
                             ((uint32_t)c->inbuf[3] << 8) | c->inbuf[4];
             if (kbps >= 100 && kbps <= 20000)
                 gNewBitrateKbps.store((int)kbps);
+        } else if (c->inbuf[0] == 'F') {
+            c->refreshToken = ((uint16_t)c->inbuf[1] << 8) | c->inbuf[2];
+            c->refreshAfter = gCaptureSerial.load();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+            });
         } else { // 'P'
             int fps = c->inbuf[1] & 0x7f, pct = c->inbuf[2] & 0x7f;
             if (fps < 5 || fps > 60 || pct < 25 || pct > 100 || !gEncQ)

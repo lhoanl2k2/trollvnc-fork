@@ -167,7 +167,7 @@ void CARenderServerRenderDisplay(kern_return_t a, CFStringRef b, IOSurfaceRef su
 
 #pragma mark - Rendering
 
-static CFIndex sDirtyFrameCount = 0;
+static CFIndex sDirtyFrameCount = -1;
 
 - (BOOL)renderDisplayToScreenSurface:(IOSurfaceRef)dstSurface {
 #if TARGET_OS_SIMULATOR
@@ -393,7 +393,7 @@ static CFIndex sDirtyFrameCount = 0;
 }
 
 - (void)forceNextFrameUpdate {
-    sDirtyFrameCount = 0; // Force next frame to be treated as dirty
+    sDirtyFrameCount = -1; // Force next frame to be treated as dirty even when dirtyFrameCount is 0
 }
 
 #pragma mark - Private Methods
